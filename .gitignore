@@ -27,3 +27,20 @@ ENV/
 .idea/
 .DS_Store
 Thumbs.db
+
+
+# Next.js
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/node_modules/
+frontend/next-env.d.ts
+
+# Next.js local environment files
+frontend/.env*.local
+
+# Debug logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
