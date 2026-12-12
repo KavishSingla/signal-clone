@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Send, Smile, Paperclip, MoreVertical, Phone, Video, Info, 
-  Check, CheckCheck, Trash2, Eraser, UserCog, Clock, X, Users,
+  Check, CheckCheck, Trash2, Eraser, UserCog, X, Users, 
   UserPlus, UserMinus, Shield, LogOut 
 } from 'lucide-react';
 import Sidebar from '../../components/sidebar/Sidebar';
@@ -11,6 +11,16 @@ import { useAuth } from '../../context/AuthContext';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { api } from '../../services/api';
 import { Message, Conversation, GroupMember, User } from '../../types';
+
+// Built-in Signal Emoji Palette (Zero external library dependencies!)
+const EMOJI_LIST = [
+  '😀', '😂', '🤣', '😊', '😍', '🥰', '😘', '😎',
+  '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕',
+  '😭', '😢', '😤', '😠', '🤯', '😳', '🥺', '😱',
+  '👍', '👎', '👏', '🙌', '🤝', '🙏', '💪', '✌️',
+  '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '💔',
+  '🔥', '✨', '🎉', '💯', '🚀', '⚡', '✅', '👀'
+];
 
 export default function ChatPage() {
   const { user } = useAuth();
@@ -22,6 +32,11 @@ export default function ChatPage() {
   const [composerText, setComposerText] = useState('');
   const [isContactTyping, setIsContactTyping] = useState(false);
   const typingTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Emoji Picker State
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const emojiPickerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Context Menu & Modal States
   const [showMenu, setShowMenu] = useState(false);
@@ -40,7 +55,6 @@ export default function ChatPage() {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Safely retrieve token on client mount
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const storedToken = localStorage.getItem('token');
@@ -48,11 +62,14 @@ export default function ChatPage() {
     }
   }, []);
 
-  // Close dropdown on outside click
+  // Close 3-dots menu and Emoji Picker when clicking outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setShowMenu(false);
+      }
+      if (emojiPickerRef.current && !emojiPickerRef.current.contains(e.target as Node)) {
+        setShowEmojiPicker(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -112,30 +129,25 @@ export default function ChatPage() {
     }
   };
 
-    const handleSelectConversation = async (convId: number) => {
+  const handleSelectConversation = async (convId: number) => {
     setActiveConvId(convId);
     setIsContactTyping(false);
     setShowMenu(false);
+    setShowEmojiPicker(false);
     setShowGroupInfo(false);
     setGroupActionError('');
 
-    // 1. Immediately mark all messages in this conversation as READ on backend
     try {
       await api.post(`/conversations/${convId}/read`);
     } catch (err) {
-      console.error('Failed to mark conversation as read', err);
+      // Ignore if /read route isn't present on older commit
     }
 
-    // 2. Load metadata & chat messages
     loadActiveConversationDetails(convId);
     loadMessageHistory(convId);
-
-    // 3. Trigger sidebar refresh so unread counter badge disappears immediately!
-    setRefreshTrigger(prev => prev + 1);
   };
 
-
-  // Search users globally to add to group (Admin action)
+  // Search users to add to group (Admin action)
   useEffect(() => {
     const timer = setTimeout(async () => {
       if (addMemberSearch.trim().length >= 2) {
@@ -204,7 +216,7 @@ export default function ChatPage() {
   // Actions from 3-dots menu
   const handleDeleteConversation = async () => {
     if (!activeConvId) return;
-    if (!confirm('Are you sure you want to delete this entire conversation? All messages will be permanently lost.')) return;
+    if (!confirm('Are you sure you want to delete this entire conversation?')) return;
 
     try {
       await api.delete(`/conversations/${activeConvId}`);
@@ -313,6 +325,12 @@ export default function ChatPage() {
 
   const { sendEvent } = useWebSocket({ token, onMessageReceived: handleWebSocketMessage });
 
+  // Insert chosen emoji into the message composer input
+  const handleEmojiClick = (emoji: string) => {
+    setComposerText(prev => prev + emoji);
+    inputRef.current?.focus();
+  };
+
   const handleSendMessage = (e: React.FormEvent) => {
     e.preventDefault();
     if (!composerText.trim() || !activeConvId) return;
@@ -325,6 +343,7 @@ export default function ChatPage() {
     });
 
     setComposerText('');
+    setShowEmojiPicker(false);
     sendEvent({
       event: 'typing',
       conversation_id: activeConvId,
@@ -352,7 +371,6 @@ export default function ChatPage() {
     }, 2000);
   };
 
-  // Helper to resolve display name of sender inside group chats
   const getSenderName = (senderId: number) => {
     const found = groupMembers.find(m => m.user_id === senderId);
     return found ? found.user.display_name : `User #${senderId}`;
@@ -369,18 +387,18 @@ export default function ChatPage() {
       <div className="flex-1 flex h-full bg-gray-50 dark:bg-zinc-950 overflow-hidden">
         {activeConv ? (
           <>
-            {/* Center Chat Message Window */}
+            {/* Center Chat Column */}
             <div className="flex-1 flex flex-col h-full overflow-hidden">
               {/* Header */}
               <div className="flex items-center justify-between px-6 py-3 bg-white dark:bg-zinc-900 border-b border-gray-100 dark:border-zinc-800/80 shadow-sm relative">
                 <div 
                   onClick={() => activeConv.is_group && setShowGroupInfo(prev => !prev)}
-                  className={`flex items-center space-x-3 ${activeConv.is_group ? 'cursor-pointer hover:opacity-90' : ''}`}
+                  className={`flex items-center space-x-3 ${activeConv.is_group ? 'cursor-pointer' : ''}`}
                 >
                   <img 
                     src={activeConv.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${activeConv.name}`} 
                     alt="Avatar" 
-                    className="h-10 w-10 rounded-full border dark:border-zinc-800 object-cover bg-zinc-100" 
+                    className="h-10 w-10 rounded-full border dark:border-zinc-800 object-cover" 
                   />
                   <div>
                     <div className="flex items-center space-x-2">
@@ -395,14 +413,14 @@ export default function ChatPage() {
                       {isContactTyping 
                         ? 'Typing...' 
                         : activeConv.is_group 
-                          ? 'Click header to view group members'
+                          ? 'Click header or info icon to view group members'
                           : (activeConv.other_member?.status === 'online' ? 'Online' : 'Offline')}
                     </p>
                   </div>
                 </div>
 
                 {/* Header Action Icons */}
-                <div className="flex items-center space-x-4 text-gray-500 dark:text-zinc-400">
+                <div className="flex items-center space-x-3 text-gray-500 dark:text-zinc-400">
                   <button className="p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800" title="Voice Call (Coming Soon)">
                     <Phone className="h-5 w-5" />
                   </button>
@@ -412,7 +430,7 @@ export default function ChatPage() {
                   <button 
                     onClick={() => setShowGroupInfo(prev => !prev)}
                     className={`p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800 ${showGroupInfo ? 'text-[#2c6bed] bg-blue-50 dark:bg-blue-950/30' : ''}`}
-                    title="Conversation Info"
+                    title="Conversation Info & Members"
                   >
                     <Info className="h-5 w-5" />
                   </button>
@@ -421,14 +439,14 @@ export default function ChatPage() {
                   <div className="relative" ref={menuRef}>
                     <button 
                       onClick={() => setShowMenu(prev => !prev)}
-                      className="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-600 dark:text-zinc-300"
+                      className="p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-600 dark:text-zinc-300"
                     >
                       <MoreVertical className="h-5 w-5" />
                     </button>
 
                     {/* 3-DOTS DROPDOWN MENU */}
                     {showMenu && (
-                      <div className="absolute right-0 top-8 z-50 w-56 rounded-xl bg-white p-1.5 shadow-xl border border-gray-100 dark:bg-zinc-900 dark:border-zinc-800">
+                      <div className="absolute right-0 top-9 z-50 w-56 rounded-xl bg-white p-1.5 shadow-xl border border-gray-100 dark:bg-zinc-900 dark:border-zinc-800">
                         {activeConv.is_group ? (
                           <button
                             onClick={() => {
@@ -490,7 +508,7 @@ export default function ChatPage() {
                 </div>
               </div>
 
-              {/* Chat Messages stream */}
+              {/* Chat Messages */}
               <div className="flex-1 overflow-y-auto p-6 space-y-3">
                 {messages.map((msg, index) => {
                   const isMe = msg.sender_id === user?.id;
@@ -508,7 +526,6 @@ export default function ChatPage() {
                   return (
                     <div key={msg.id || index} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
                       <div className="max-w-[70%] flex flex-col">
-                        {/* Show sender name inside Group Chats for incoming messages */}
                         {activeConv.is_group && !isMe && (
                           <span className="text-[11px] font-bold text-[#2c6bed] ml-2 mb-0.5">
                             {getSenderName(msg.sender_id)}
@@ -521,7 +538,7 @@ export default function ChatPage() {
                               : 'bg-white dark:bg-zinc-800 border border-gray-100 dark:border-zinc-800 text-gray-900 dark:text-zinc-100 rounded-bl-none'
                           }`}
                         >
-                          <p>{msg.content}</p>
+                          <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                           
                           <div className="flex items-center justify-end space-x-1 mt-1 text-[9px] opacity-70">
                             <span>
@@ -560,21 +577,64 @@ export default function ChatPage() {
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* Input Composer */}
-              <div className="p-4 bg-white dark:bg-zinc-900 border-t border-gray-100 dark:border-zinc-800/80">
+              {/* Input Composer with Working Emoji Picker */}
+              <div className="p-4 bg-white dark:bg-zinc-900 border-t border-gray-100 dark:border-zinc-800/80 relative">
+                
+                {/* FLOATING EMOJI PICKER POPOVER */}
+                {showEmojiPicker && (
+                  <div 
+                    ref={emojiPickerRef}
+                    className="absolute right-14 bottom-16 z-50 w-72 rounded-2xl bg-white dark:bg-zinc-900 p-3 shadow-2xl border border-gray-200 dark:border-zinc-800"
+                  >
+                    <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-100 dark:border-zinc-800">
+                      <span className="text-xs font-bold text-gray-500 dark:text-zinc-400">Emojis</span>
+                      <button 
+                        type="button"
+                        onClick={() => setShowEmojiPicker(false)}
+                        className="text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1 max-h-48 overflow-y-auto">
+                      {EMOJI_LIST.map((emoji) => (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => handleEmojiClick(emoji)}
+                          className="p-1.5 text-lg hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-lg transition-transform hover:scale-125 flex items-center justify-center"
+                        >
+                          {emoji}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <form onSubmit={handleSendMessage} className="flex items-center space-x-3">
                   <button type="button" className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200">
                     <Paperclip className="h-5 w-5" />
                   </button>
                   <div className="flex-1 relative">
                     <input
+                      ref={inputRef}
                       type="text"
                       value={composerText}
                       onChange={handleInputChange}
                       placeholder="New Message"
                       className="w-full rounded-full bg-gray-100 dark:bg-zinc-800 pl-4 pr-10 py-2.5 text-sm placeholder-gray-400 focus:outline-none dark:text-zinc-100"
                     />
-                    <button type="button" className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200">
+                    {/* WORKING SMILEY EMOJI BUTTON */}
+                    <button 
+                      type="button" 
+                      onClick={() => setShowEmojiPicker(prev => !prev)}
+                      className={`absolute right-3 top-2.5 transition-colors ${
+                        showEmojiPicker 
+                          ? 'text-[#2c6bed]' 
+                          : 'text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200'
+                      }`}
+                      title="Insert Emoji"
+                    >
                       <Smile className="h-5 w-5" />
                     </button>
                   </div>
@@ -589,7 +649,7 @@ export default function ChatPage() {
               </div>
             </div>
 
-            {/* Right-Hand Conversation / Group Info Drawer */}
+            {/* RIGHT-HAND CONVERSATION / GROUP INFO DRAWER */}
             {showGroupInfo && (
               <div className="w-80 h-full bg-white dark:bg-zinc-900 border-l border-gray-200 dark:border-zinc-800 flex flex-col">
                 <div className="flex items-center justify-between px-5 py-3.5 border-b dark:border-zinc-800">
@@ -605,7 +665,6 @@ export default function ChatPage() {
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-5 space-y-6">
-                  {/* Avatar & Info Panel */}
                   <div className="flex flex-col items-center text-center">
                     <img
                       src={activeConv.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${activeConv.name}`}
@@ -630,7 +689,6 @@ export default function ChatPage() {
                     </div>
                   )}
 
-                  {/* Admin Control: Search & Add Member */}
                   {activeConv.is_group && isGroupAdmin && (
                     <div className="space-y-2 pt-2 border-t dark:border-zinc-800">
                       <label className="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center space-x-1">
@@ -672,7 +730,6 @@ export default function ChatPage() {
                     </div>
                   )}
 
-                  {/* Group Members List */}
                   {activeConv.is_group && (
                     <div className="space-y-2 pt-2 border-t dark:border-zinc-800">
                       <div className="flex items-center justify-between">
@@ -699,11 +756,9 @@ export default function ChatPage() {
                                   className="h-8 w-8 rounded-full bg-zinc-100 object-cover flex-shrink-0"
                                 />
                                 <div className="min-w-0">
-                                  <div className="flex items-center space-x-1">
-                                    <p className="text-xs font-semibold text-gray-800 dark:text-zinc-200 truncate">
-                                      {member.user.display_name} {isSelf && '(You)'}
-                                    </p>
-                                  </div>
+                                  <p className="text-xs font-semibold text-gray-800 dark:text-zinc-200 truncate">
+                                    {member.user.display_name} {isSelf && '(You)'}
+                                  </p>
                                   <p className="text-[10px] text-gray-400 truncate">@{member.user.username}</p>
                                 </div>
                               </div>
@@ -718,7 +773,6 @@ export default function ChatPage() {
                                   <span className="text-[10px] text-gray-400 px-1">Member</span>
                                 )}
 
-                                {/* Admin button to remove other members */}
                                 {isGroupAdmin && !isSelf && (
                                   <button
                                     onClick={() => handleRemoveMemberFromGroup(member.user_id, member.user.display_name)}
@@ -734,7 +788,6 @@ export default function ChatPage() {
                         })}
                       </div>
 
-                      {/* Leave Group Button */}
                       {user && (
                         <button
                           onClick={() => handleRemoveMemberFromGroup(user.id, user.display_name)}
