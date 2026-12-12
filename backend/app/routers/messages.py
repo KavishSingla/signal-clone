@@ -66,3 +66,29 @@ def get_message_history(
         ))
 
     return response
+
+@router.post("/{conversation_id}/read", status_code=status.HTTP_200_OK)
+def mark_conversation_as_read(
+    conversation_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Marks all unread messages in this conversation as read for the current user."""
+    # Find all unread receipts for the current user on messages in this conversation
+    receipts = (
+        db.query(MessageReceipt)
+        .join(Message, MessageReceipt.message_id == Message.id)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.sender_id != current_user.id,
+            MessageReceipt.user_id == current_user.id,
+            MessageReceipt.status != "read",
+        )
+        .all()
+    )
+
+    for receipt in receipts:
+        receipt.status = "read"
+
+    db.commit()
+    return {"detail": "Marked as read", "count": len(receipts), "conversation_id": conversation_id}

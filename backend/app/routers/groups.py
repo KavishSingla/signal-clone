@@ -234,3 +234,71 @@ def remove_member_from_group(
     db.commit()
 
     return {"detail": "Successfully removed user from the group", "user_id": payload.user_id}
+
+
+@router.delete("/{conversation_id}/members/{target_user_id}", status_code=status.HTTP_200_OK)
+def remove_member_by_id(
+    conversation_id: int,
+    target_user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    # 1. Check conversation exists
+    conversation = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+    if not conversation or not conversation.is_group:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Group conversation not found"
+        )
+
+    # 2. Authenticate requester's permissions (Must be Admin or leaving self)
+    requester_member = db.query(ConversationMember).filter(
+        ConversationMember.conversation_id == conversation_id,
+        ConversationMember.user_id == current_user.id
+    ).first()
+
+    if not requester_member:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not associated with this group"
+        )
+
+    is_leaving_self = (current_user.id == target_user_id)
+    if requester_member.role != "admin" and not is_leaving_self:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only group administrators can remove members"
+        )
+
+    # 3. Retrieve member to delete
+    member_to_remove = db.query(ConversationMember).filter(
+        ConversationMember.conversation_id == conversation_id,
+        ConversationMember.user_id == target_user_id
+    ).first()
+
+    if not member_to_remove:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target member not found in this group"
+        )
+
+    target_user = member_to_remove.user
+    db.delete(member_to_remove)
+    db.commit()
+
+    # Append system message describing departure
+    exit_text = (
+        f"{target_user.display_name} left the group"
+        if is_leaving_self
+        else f"{current_user.display_name} removed {target_user.display_name} from the group"
+    )
+    system_msg = Message(
+        conversation_id=conversation_id,
+        sender_id=current_user.id,
+        content=exit_text,
+        msg_type="system"
+    )
+    db.add(system_msg)
+    db.commit()
+
+    return {"detail": "Successfully removed user from the group", "user_id": target_user_id}

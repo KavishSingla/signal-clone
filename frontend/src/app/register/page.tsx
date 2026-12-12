@@ -34,7 +34,7 @@ export default function RegisterPage() {
     }
   };
 
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setLoading(true);
@@ -50,13 +50,25 @@ export default function RegisterPage() {
       // Show mock verification dialog
       setShowOtpDialog(true);
     } catch (err: any) {
-      setError(err.response?.data?.detail || 'Registration failed. Check if username/phone exists.');
+      const detail = err.response?.data?.detail;
+      if (Array.isArray(detail)) {
+        // Parse and format FastAPI validation errors into a single clean string
+        const formattedErrors = detail
+          .map((errObj: any) => `${errObj.loc[errObj.loc.length - 1]}: ${errObj.msg}`)
+          .join(', ');
+        setError(formattedErrors);
+      } else if (typeof detail === 'string') {
+        setError(detail);
+      } else {
+        setError('Registration failed. Check if username or phone already exists.');
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  const handleOtpSubmit = async (e: React.FormEvent) => {
+
+    const handleOtpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setOtpError('');
     setOtpLoading(true);
@@ -69,11 +81,22 @@ export default function RegisterPage() {
       // Verification successful! Send to Login
       router.push('/login');
     } catch (err: any) {
-      setOtpError(err.response?.data?.detail || 'Incorrect code. Try "123456"');
+      const detail = err.response?.data?.detail;
+      if (Array.isArray(detail)) {
+        const formattedErrors = detail
+          .map((errObj: any) => `${errObj.loc[errObj.loc.length - 1]}: ${errObj.msg}`)
+          .join(', ');
+        setOtpError(formattedErrors);
+      } else if (typeof detail === 'string') {
+        setOtpError(detail);
+      } else {
+        setOtpError('Incorrect code. Try "123456"');
+      }
     } finally {
       setOtpLoading(false);
     }
   };
+
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-gray-50 px-4 py-12 dark:bg-zinc-950 sm:px-6 lg:px-8">

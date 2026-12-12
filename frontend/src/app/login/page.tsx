@@ -12,7 +12,7 @@ export default function LoginPage() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+    const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setLoading(true);
@@ -25,11 +25,22 @@ export default function LoginPage() {
       // Store token and redirect via AuthContext
       await login(res.data.access_token);
     } catch (err: any) {
-      setError(err.response?.data?.detail || 'Invalid username/phone or password');
+      const detail = err.response?.data?.detail;
+      if (Array.isArray(detail)) {
+        const formattedErrors = detail
+          .map((errObj: any) => `${errObj.loc[errObj.loc.length - 1]}: ${errObj.msg}`)
+          .join(', ');
+        setError(formattedErrors);
+      } else if (typeof detail === 'string') {
+        setError(detail);
+      } else {
+        setError('Invalid username/phone or password');
+      }
     } finally {
       setLoading(false);
     }
   };
+
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-gray-50 px-4 py-12 dark:bg-zinc-950 sm:px-6 lg:px-8">

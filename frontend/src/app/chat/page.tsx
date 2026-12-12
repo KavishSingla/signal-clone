@@ -1,15 +1,21 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Send, Smile, Paperclip, MoreVertical, Phone, Video, Info, User, Check, CheckCheck } from 'lucide-react';
+import { 
+  Send, Smile, Paperclip, MoreVertical, Phone, Video, Info, 
+  Check, CheckCheck, Trash2, Eraser, UserCog, Clock, X, Users,
+  UserPlus, UserMinus, Shield, LogOut 
+} from 'lucide-react';
 import Sidebar from '../../components/sidebar/Sidebar';
 import { useAuth } from '../../context/AuthContext';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { api } from '../../services/api';
-import { Message, Conversation } from '../../types';
+import { Message, Conversation, GroupMember, User } from '../../types';
 
 export default function ChatPage() {
   const { user } = useAuth();
+  const [token, setToken] = useState<string | null>(null);
+
   const [activeConvId, setActiveConvId] = useState<number | null>(null);
   const [activeConv, setActiveConv] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -17,10 +23,42 @@ export default function ChatPage() {
   const [isContactTyping, setIsContactTyping] = useState(false);
   const typingTimerRef = useRef<NodeJS.Timeout | null>(null);
 
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+  // Context Menu & Modal States
+  const [showMenu, setShowMenu] = useState(false);
+  const [showEditContactModal, setShowEditContactModal] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editError, setEditError] = useState('');
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  // Scroll to bottom on new message
+  // Group Info & Admin Controls Drawer States
+  const [showGroupInfo, setShowGroupInfo] = useState(false);
+  const [groupMembers, setGroupMembers] = useState<GroupMember[]>([]);
+  const [addMemberSearch, setAddMemberSearch] = useState('');
+  const [addMemberResults, setAddMemberResults] = useState<User[]>([]);
+  const [groupActionError, setGroupActionError] = useState('');
+
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Safely retrieve token on client mount
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const storedToken = localStorage.getItem('token');
+      if (storedToken) setToken(storedToken);
+    }
+  }, []);
+
+  // Close dropdown on outside click
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setShowMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
@@ -29,26 +67,36 @@ export default function ChatPage() {
     scrollToBottom();
   }, [messages, isContactTyping]);
 
-  // Load conversation detail metadata
   const loadActiveConversationDetails = async (convId: number) => {
     try {
-      const res = await api.get<Conversation[]>(`/conversations/`);
+      const res = await api.get<Conversation[]>('/conversations/');
       const details = res.data.find(c => c.id === convId);
       if (details) {
         setActiveConv(details);
+        setEditName(details.name || '');
+        if (details.is_group) {
+          loadGroupMembers(convId);
+        }
       }
     } catch (err) {
       console.error(err);
     }
   };
 
-  // Load messages history
+  const loadGroupMembers = async (convId: number) => {
+    try {
+      const res = await api.get<GroupMember[]>(`/conversations/${convId}/members`);
+      setGroupMembers(res.data);
+    } catch (err) {
+      console.error('Failed to load group members', err);
+    }
+  };
+
   const loadMessageHistory = async (convId: number) => {
     try {
       const res = await api.get<Message[]>(`/conversations/${convId}/messages`);
       setMessages(res.data);
-      
-      // Auto-trigger read receipts on WebSocket after fetching unread messages
+
       res.data.forEach(msg => {
         if (msg.sender_id !== user?.id && msg.status !== 'read') {
           sendEvent({
@@ -64,17 +112,164 @@ export default function ChatPage() {
     }
   };
 
-  const handleSelectConversation = (convId: number) => {
+    const handleSelectConversation = async (convId: number) => {
     setActiveConvId(convId);
     setIsContactTyping(false);
+    setShowMenu(false);
+    setShowGroupInfo(false);
+    setGroupActionError('');
+
+    // 1. Immediately mark all messages in this conversation as READ on backend
+    try {
+      await api.post(`/conversations/${convId}/read`);
+    } catch (err) {
+      console.error('Failed to mark conversation as read', err);
+    }
+
+    // 2. Load metadata & chat messages
     loadActiveConversationDetails(convId);
     loadMessageHistory(convId);
+
+    // 3. Trigger sidebar refresh so unread counter badge disappears immediately!
+    setRefreshTrigger(prev => prev + 1);
   };
 
-  // Listen to WebSocket events
+
+  // Search users globally to add to group (Admin action)
+  useEffect(() => {
+    const timer = setTimeout(async () => {
+      if (addMemberSearch.trim().length >= 2) {
+        try {
+          const res = await api.get<User[]>(`/contacts/search?q=${encodeURIComponent(addMemberSearch.trim())}`);
+          setAddMemberResults(res.data);
+        } catch (err) {
+          console.error(err);
+        }
+      } else {
+        setAddMemberResults([]);
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [addMemberSearch]);
+
+  // Check if current logged-in user is Admin of this group
+  const currentUserRole = groupMembers.find(m => m.user_id === user?.id)?.role;
+  const isGroupAdmin = currentUserRole === 'admin';
+
+  // Admin Action: Add member to group
+  const handleAddMemberToGroup = async (newUserId: number) => {
+    if (!activeConvId) return;
+    setGroupActionError('');
+    try {
+      await api.post(`/conversations/${activeConvId}/members`, {
+        user_id: newUserId
+      });
+      setAddMemberSearch('');
+      setAddMemberResults([]);
+      await loadGroupMembers(activeConvId);
+      await loadMessageHistory(activeConvId);
+    } catch (err: any) {
+      setGroupActionError(err.response?.data?.detail || 'Failed to add member');
+    }
+  };
+
+  // Admin Action: Remove member from group (or Leave group)
+  const handleRemoveMemberFromGroup = async (targetUserId: number, targetName: string) => {
+    if (!activeConvId) return;
+    const isSelf = targetUserId === user?.id;
+    const confirmMsg = isSelf 
+      ? 'Are you sure you want to leave this group?' 
+      : `Remove ${targetName} from this group?`;
+
+    if (!confirm(confirmMsg)) return;
+    setGroupActionError('');
+
+    try {
+      await api.delete(`/conversations/${activeConvId}/members/${targetUserId}`);
+      if (isSelf) {
+        setShowGroupInfo(false);
+        setActiveConvId(null);
+        setActiveConv(null);
+        setMessages([]);
+        setRefreshTrigger(prev => prev + 1);
+      } else {
+        await loadGroupMembers(activeConvId);
+        await loadMessageHistory(activeConvId);
+      }
+    } catch (err: any) {
+      setGroupActionError(err.response?.data?.detail || 'Failed to remove member');
+    }
+  };
+
+  // Actions from 3-dots menu
+  const handleDeleteConversation = async () => {
+    if (!activeConvId) return;
+    if (!confirm('Are you sure you want to delete this entire conversation? All messages will be permanently lost.')) return;
+
+    try {
+      await api.delete(`/conversations/${activeConvId}`);
+      setActiveConvId(null);
+      setActiveConv(null);
+      setMessages([]);
+      setShowMenu(false);
+      setShowGroupInfo(false);
+      setRefreshTrigger(prev => prev + 1);
+    } catch (err) {
+      console.error('Failed to delete conversation', err);
+    }
+  };
+
+  const handleClearMessages = async () => {
+    if (!activeConvId) return;
+    if (!confirm('Clear all messages in this conversation?')) return;
+
+    try {
+      await api.delete(`/conversations/${activeConvId}/messages`);
+      setMessages([]);
+      setShowMenu(false);
+      setRefreshTrigger(prev => prev + 1);
+    } catch (err) {
+      console.error('Failed to clear messages', err);
+    }
+  };
+
+  const handleEditContactSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editName.trim() || !activeConv) return;
+    setEditError('');
+
+    try {
+      if (!activeConv.is_group && activeConv.other_member) {
+        await api.put(`/contacts/${activeConv.other_member.id}`, {
+          display_name: editName.trim()
+        });
+      }
+      setShowEditContactModal(false);
+      setShowMenu(false);
+      loadActiveConversationDetails(activeConv.id);
+      setRefreshTrigger(prev => prev + 1);
+    } catch (err: any) {
+      setEditError(err.response?.data?.detail || 'Failed to update contact');
+    }
+  };
+
+  const handleSetDisappearingTimer = async (seconds: number) => {
+    if (!activeConvId) return;
+    try {
+      await api.put(`/conversations/${activeConvId}/disappearing`, {
+        timer_seconds: seconds
+      });
+      setShowMenu(false);
+      loadActiveConversationDetails(activeConvId);
+      loadMessageHistory(activeConvId);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  // WebSocket message receiver
   const handleWebSocketMessage = (data: any) => {
     const { event, conversation_id } = data;
-
     if (conversation_id !== activeConvId) return;
 
     if (event === 'message') {
@@ -92,7 +287,6 @@ export default function ChatPage() {
 
       setMessages(prev => [...prev, newMsg]);
 
-      // If incoming from contact, immediately send a "read" receipt
       if (data.sender_id !== user?.id) {
         sendEvent({
           event: 'receipt',
@@ -101,13 +295,11 @@ export default function ChatPage() {
           status: 'read'
         });
       }
-    } 
-    else if (event === 'typing') {
+    } else if (event === 'typing') {
       if (data.user_id !== user?.id) {
         setIsContactTyping(data.is_typing);
       }
-    } 
-    else if (event === 'receipt') {
+    } else if (event === 'receipt') {
       setMessages(prev =>
         prev.map(msg => {
           if (msg.id === data.message_id) {
@@ -125,7 +317,6 @@ export default function ChatPage() {
     e.preventDefault();
     if (!composerText.trim() || !activeConvId) return;
 
-    // Send via socket
     sendEvent({
       event: 'message',
       conversation_id: activeConvId,
@@ -134,8 +325,6 @@ export default function ChatPage() {
     });
 
     setComposerText('');
-    
-    // Stop typing state
     sendEvent({
       event: 'typing',
       conversation_id: activeConvId,
@@ -143,20 +332,16 @@ export default function ChatPage() {
     });
   };
 
-  // Handle typing state triggers
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setComposerText(e.target.value);
-
     if (!activeConvId) return;
 
-    // Send start typing event
     sendEvent({
       event: 'typing',
       conversation_id: activeConvId,
       is_typing: true
     });
 
-    // Debounce to trigger stop typing event
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     typingTimerRef.current = setTimeout(() => {
       sendEvent({
@@ -167,140 +352,405 @@ export default function ChatPage() {
     }, 2000);
   };
 
+  // Helper to resolve display name of sender inside group chats
+  const getSenderName = (senderId: number) => {
+    const found = groupMembers.find(m => m.user_id === senderId);
+    return found ? found.user.display_name : `User #${senderId}`;
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white dark:bg-zinc-950">
-      
-      {/* Sidebar Component */}
       <Sidebar 
+        key={refreshTrigger}
         onSelectConversation={handleSelectConversation} 
         activeConversationId={activeConvId} 
       />
 
-      {/* Main Active Conversation Window */}
-      <div className="flex-1 flex flex-col h-full bg-gray-50 dark:bg-zinc-950">
+      <div className="flex-1 flex h-full bg-gray-50 dark:bg-zinc-950 overflow-hidden">
         {activeConv ? (
           <>
-            {/* Header bar */}
-            <div className="flex items-center justify-between px-6 py-3 bg-white dark:bg-zinc-900 border-b border-gray-100 dark:border-zinc-800/80 shadow-sm">
-              <div className="flex items-center space-x-3">
-                <img 
-                  src={activeConv.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${activeConv.name}`} 
-                  alt="Recipient Avatar" 
-                  className="h-10 w-10 rounded-full border dark:border-zinc-800 object-cover" 
-                />
-                <div>
-                  <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">{activeConv.name}</h3>
-                  <p className="text-xs text-green-500 font-medium">
-                    {isContactTyping ? 'Typing...' : (!activeConv.is_group && activeConv.other_member?.status === 'online' ? 'Online' : 'Offline')}
-                  </p>
+            {/* Center Chat Message Window */}
+            <div className="flex-1 flex flex-col h-full overflow-hidden">
+              {/* Header */}
+              <div className="flex items-center justify-between px-6 py-3 bg-white dark:bg-zinc-900 border-b border-gray-100 dark:border-zinc-800/80 shadow-sm relative">
+                <div 
+                  onClick={() => activeConv.is_group && setShowGroupInfo(prev => !prev)}
+                  className={`flex items-center space-x-3 ${activeConv.is_group ? 'cursor-pointer hover:opacity-90' : ''}`}
+                >
+                  <img 
+                    src={activeConv.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${activeConv.name}`} 
+                    alt="Avatar" 
+                    className="h-10 w-10 rounded-full border dark:border-zinc-800 object-cover bg-zinc-100" 
+                  />
+                  <div>
+                    <div className="flex items-center space-x-2">
+                      <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">{activeConv.name}</h3>
+                      {activeConv.is_group && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/40 text-[#2c6bed] font-semibold">
+                          {groupMembers.length} members
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-green-500 font-medium">
+                      {isContactTyping 
+                        ? 'Typing...' 
+                        : activeConv.is_group 
+                          ? 'Click header to view group members'
+                          : (activeConv.other_member?.status === 'online' ? 'Online' : 'Offline')}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Header Action Icons */}
+                <div className="flex items-center space-x-4 text-gray-500 dark:text-zinc-400">
+                  <button className="p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800" title="Voice Call (Coming Soon)">
+                    <Phone className="h-5 w-5" />
+                  </button>
+                  <button className="p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800" title="Video Call (Coming Soon)">
+                    <Video className="h-5 w-5" />
+                  </button>
+                  <button 
+                    onClick={() => setShowGroupInfo(prev => !prev)}
+                    className={`p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800 ${showGroupInfo ? 'text-[#2c6bed] bg-blue-50 dark:bg-blue-950/30' : ''}`}
+                    title="Conversation Info"
+                  >
+                    <Info className="h-5 w-5" />
+                  </button>
+                  
+                  {/* 3-DOTS BUTTON */}
+                  <div className="relative" ref={menuRef}>
+                    <button 
+                      onClick={() => setShowMenu(prev => !prev)}
+                      className="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-600 dark:text-zinc-300"
+                    >
+                      <MoreVertical className="h-5 w-5" />
+                    </button>
+
+                    {/* 3-DOTS DROPDOWN MENU */}
+                    {showMenu && (
+                      <div className="absolute right-0 top-8 z-50 w-56 rounded-xl bg-white p-1.5 shadow-xl border border-gray-100 dark:bg-zinc-900 dark:border-zinc-800">
+                        {activeConv.is_group ? (
+                          <button
+                            onClick={() => {
+                              setShowGroupInfo(true);
+                              setShowMenu(false);
+                            }}
+                            className="flex w-full items-center space-x-2.5 rounded-lg px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                          >
+                            <Users className="h-4 w-4 text-[#2c6bed]" />
+                            <span>View & Manage Members</span>
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => {
+                              setEditName(activeConv.name || '');
+                              setShowEditContactModal(true);
+                              setShowMenu(false);
+                            }}
+                            className="flex w-full items-center space-x-2.5 rounded-lg px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                          >
+                            <UserCog className="h-4 w-4 text-gray-500" />
+                            <span>Edit Contact Name</span>
+                          </button>
+                        )}
+
+                        <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                          Disappearing Timer
+                        </div>
+                        <div className="grid grid-cols-4 gap-1 px-2 pb-2 border-b dark:border-zinc-800">
+                          {[0, 30, 86400, 604800].map((t) => (
+                            <button
+                              key={t}
+                              onClick={() => handleSetDisappearingTimer(t)}
+                              className="rounded py-1 text-[10px] font-semibold bg-gray-50 hover:bg-gray-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-gray-700 dark:text-zinc-200"
+                            >
+                              {t === 0 ? 'Off' : t === 30 ? '30s' : t === 86400 ? '1d' : '1w'}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          onClick={handleClearMessages}
+                          className="flex w-full items-center space-x-2.5 rounded-lg px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-100 dark:text-zinc-200 dark:hover:bg-zinc-800 mt-1"
+                        >
+                          <Eraser className="h-4 w-4 text-gray-500" />
+                          <span>Clear Messages</span>
+                        </button>
+
+                        <button
+                          onClick={handleDeleteConversation}
+                          className="flex w-full items-center space-x-2.5 rounded-lg px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30"
+                        >
+                          <Trash2 className="h-4 w-4 text-red-500" />
+                          <span>Delete Conversation</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              {/* Action utilities */}
-              <div className="flex items-center space-x-4 text-gray-500 dark:text-zinc-400">
-                <Phone className="h-5 w-5 hover:text-gray-700 dark:hover:text-zinc-200 cursor-pointer" />
-                <Video className="h-5 w-5 hover:text-gray-700 dark:hover:text-zinc-200 cursor-pointer" />
-                <Info className="h-5 w-5 hover:text-gray-700 dark:hover:text-zinc-200 cursor-pointer" />
-                <MoreVertical className="h-5 w-5 hover:text-gray-700 dark:hover:text-zinc-200 cursor-pointer" />
-              </div>
-            </div>
+              {/* Chat Messages stream */}
+              <div className="flex-1 overflow-y-auto p-6 space-y-3">
+                {messages.map((msg, index) => {
+                  const isMe = msg.sender_id === user?.id;
 
-            {/* Chat message streams */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-3">
-              {messages.map((msg, index) => {
-                const isMe = msg.sender_id === user?.id;
+                  if (msg.msg_type === 'system') {
+                    return (
+                      <div key={msg.id || index} className="flex justify-center my-3">
+                        <span className="text-[11px] font-semibold tracking-wide text-gray-500 dark:text-zinc-400 bg-gray-200/50 dark:bg-zinc-800/40 px-3 py-1 rounded-full border dark:border-zinc-800">
+                          {msg.content}
+                        </span>
+                      </div>
+                    );
+                  }
 
-                if (msg.msg_type === 'system') {
                   return (
-                    <div key={msg.id || index} className="flex justify-center my-3">
-                      <span className="text-[11px] font-semibold tracking-wide text-gray-500 dark:text-zinc-400 bg-gray-200/50 dark:bg-zinc-800/40 px-3 py-1 rounded-full border dark:border-zinc-800">
-                        {msg.content}
-                      </span>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div key={msg.id || index} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
-                    <div className="max-w-[70%] flex flex-col">
-                      <div 
-                        className={`rounded-2xl px-4 py-2.5 text-sm shadow-sm ${
-                          isMe 
-                            ? 'bg-[#2c6bed] text-white rounded-br-none' 
-                            : 'bg-white dark:bg-zinc-800 border border-gray-100 dark:border-zinc-800 text-gray-900 dark:text-zinc-100 rounded-bl-none'
-                        }`}
-                      >
-                        <p>{msg.content}</p>
-                        
-                        {/* Status elements */}
-                        <div className="flex items-center justify-end space-x-1 mt-1 text-[9px] opacity-70">
-                          <span>
-                            {new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    <div key={msg.id || index} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
+                      <div className="max-w-[70%] flex flex-col">
+                        {/* Show sender name inside Group Chats for incoming messages */}
+                        {activeConv.is_group && !isMe && (
+                          <span className="text-[11px] font-bold text-[#2c6bed] ml-2 mb-0.5">
+                            {getSenderName(msg.sender_id)}
                           </span>
-                          {isMe && (
-                            <span className="ml-1">
-                              {msg.status === 'read' ? (
-                                <CheckCheck className="h-3 w-3 text-blue-300" />
-                              ) : msg.status === 'delivered' ? (
-                                <CheckCheck className="h-3 w-3 text-gray-300" />
-                              ) : (
-                                <Check className="h-3 w-3 text-gray-300" />
-                              )}
+                        )}
+                        <div 
+                          className={`rounded-2xl px-4 py-2.5 text-sm shadow-sm ${
+                            isMe 
+                              ? 'bg-[#2c6bed] text-white rounded-br-none' 
+                              : 'bg-white dark:bg-zinc-800 border border-gray-100 dark:border-zinc-800 text-gray-900 dark:text-zinc-100 rounded-bl-none'
+                          }`}
+                        >
+                          <p>{msg.content}</p>
+                          
+                          <div className="flex items-center justify-end space-x-1 mt-1 text-[9px] opacity-70">
+                            <span>
+                              {new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
-                          )}
+                            {isMe && (
+                              <span className="ml-1">
+                                {msg.status === 'read' ? (
+                                  <CheckCheck className="h-3 w-3 text-blue-300" />
+                                ) : msg.status === 'delivered' ? (
+                                  <CheckCheck className="h-3 w-3 text-gray-300" />
+                                ) : (
+                                  <Check className="h-3 w-3 text-gray-300" />
+                                )}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
 
-              {/* Typing notification indicator */}
-              {isContactTyping && (
-                <div className="flex justify-start">
-                  <div className="bg-white dark:bg-zinc-800 border dark:border-zinc-800 rounded-2xl px-4 py-2.5 rounded-bl-none">
-                    <div className="flex space-x-1">
-                      <span className="h-2 w-2 rounded-full bg-gray-400 animate-bounce"></span>
-                      <span className="h-2 w-2 rounded-full bg-gray-400 animate-bounce delay-75"></span>
-                      <span className="h-2 w-2 rounded-full bg-gray-400 animate-bounce delay-150"></span>
+                {isContactTyping && (
+                  <div className="flex justify-start">
+                    <div className="bg-white dark:bg-zinc-800 border dark:border-zinc-800 rounded-2xl px-4 py-2.5 rounded-bl-none">
+                      <div className="flex space-x-1">
+                        <span className="h-2 w-2 rounded-full bg-gray-400 animate-bounce"></span>
+                        <span className="h-2 w-2 rounded-full bg-gray-400 animate-bounce delay-75"></span>
+                        <span className="h-2 w-2 rounded-full bg-gray-400 animate-bounce delay-150"></span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
-              
-              <div ref={messagesEndRef} />
+                )}
+                
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Input Composer */}
+              <div className="p-4 bg-white dark:bg-zinc-900 border-t border-gray-100 dark:border-zinc-800/80">
+                <form onSubmit={handleSendMessage} className="flex items-center space-x-3">
+                  <button type="button" className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200">
+                    <Paperclip className="h-5 w-5" />
+                  </button>
+                  <div className="flex-1 relative">
+                    <input
+                      type="text"
+                      value={composerText}
+                      onChange={handleInputChange}
+                      placeholder="New Message"
+                      className="w-full rounded-full bg-gray-100 dark:bg-zinc-800 pl-4 pr-10 py-2.5 text-sm placeholder-gray-400 focus:outline-none dark:text-zinc-100"
+                    />
+                    <button type="button" className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200">
+                      <Smile className="h-5 w-5" />
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!composerText.trim()}
+                    className="p-2.5 bg-[#2c6bed] hover:bg-[#1b72e8] text-white rounded-full transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Send className="h-4.5 w-4.5" />
+                  </button>
+                </form>
+              </div>
             </div>
 
-            {/* Message input composer footer */}
-            <div className="p-4 bg-white dark:bg-zinc-900 border-t border-gray-100 dark:border-zinc-800/80">
-              <form onSubmit={handleSendMessage} className="flex items-center space-x-3">
-                <button type="button" className="p-2 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200">
-                  <Paperclip className="h-5 w-5" />
-                </button>
-                <div className="flex-1 relative">
-                  <input
-                    type="text"
-                    value={composerText}
-                    onChange={handleInputChange}
-                    placeholder="New Message"
-                    className="w-full rounded-full bg-gray-100 dark:bg-zinc-800 pl-4 pr-10 py-2.5 text-sm placeholder-gray-400 focus:outline-none dark:text-zinc-100"
-                  />
-                  <button type="button" className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200">
-                    <Smile className="h-5 w-5" />
+            {/* Right-Hand Conversation / Group Info Drawer */}
+            {showGroupInfo && (
+              <div className="w-80 h-full bg-white dark:bg-zinc-900 border-l border-gray-200 dark:border-zinc-800 flex flex-col">
+                <div className="flex items-center justify-between px-5 py-3.5 border-b dark:border-zinc-800">
+                  <h4 className="text-sm font-bold text-gray-900 dark:text-zinc-100">
+                    {activeConv.is_group ? 'Group Info & Members' : 'Contact Info'}
+                  </h4>
+                  <button 
+                    onClick={() => setShowGroupInfo(false)}
+                    className="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800 text-gray-400"
+                  >
+                    <X className="h-4 w-4" />
                   </button>
                 </div>
-                <button
-                  type="submit"
-                  disabled={!composerText.trim()}
-                  className="p-2.5 bg-[#2c6bed] hover:bg-[#1b72e8] text-white rounded-full transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <Send className="h-4.5 w-4.5" />
-                </button>
-              </form>
-            </div>
+
+                <div className="flex-1 overflow-y-auto p-5 space-y-6">
+                  {/* Avatar & Info Panel */}
+                  <div className="flex flex-col items-center text-center">
+                    <img
+                      src={activeConv.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${activeConv.name}`}
+                      alt="Avatar"
+                      className="h-20 w-20 rounded-full border dark:border-zinc-700 object-cover bg-zinc-100 mb-3"
+                    />
+                    <h3 className="text-base font-bold text-gray-900 dark:text-zinc-100">{activeConv.name}</h3>
+                    {activeConv.is_group ? (
+                      <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                        Group · {groupMembers.length} {groupMembers.length === 1 ? 'member' : 'members'}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                        @{activeConv.other_member?.username} · {activeConv.other_member?.phone}
+                      </p>
+                    )}
+                  </div>
+
+                  {groupActionError && (
+                    <div className="rounded-lg bg-red-50 dark:bg-red-950/30 p-2.5 text-xs text-red-600 dark:text-red-400">
+                      {groupActionError}
+                    </div>
+                  )}
+
+                  {/* Admin Control: Search & Add Member */}
+                  {activeConv.is_group && isGroupAdmin && (
+                    <div className="space-y-2 pt-2 border-t dark:border-zinc-800">
+                      <label className="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center space-x-1">
+                        <UserPlus className="h-3.5 w-3.5 text-[#2c6bed]" />
+                        <span>Add Member (Admin)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={addMemberSearch}
+                        onChange={(e) => setAddMemberSearch(e.target.value)}
+                        placeholder="Search user to add..."
+                        className="w-full rounded-lg border border-gray-200 dark:border-zinc-800 bg-gray-50 dark:bg-zinc-950 px-3 py-1.5 text-xs focus:border-[#2c6bed] focus:outline-none dark:text-zinc-100"
+                      />
+                      {addMemberResults.length > 0 && (
+                        <div className="rounded-lg border border-gray-100 dark:border-zinc-800 divide-y dark:divide-zinc-800 max-h-36 overflow-y-auto">
+                          {addMemberResults.map(candidate => {
+                            const alreadyIn = groupMembers.some(m => m.user_id === candidate.id);
+                            return (
+                              <div key={candidate.id} className="flex items-center justify-between p-2 text-xs">
+                                <div className="truncate">
+                                  <p className="font-semibold text-gray-800 dark:text-zinc-200 truncate">{candidate.display_name}</p>
+                                  <p className="text-[10px] text-gray-400">@{candidate.username}</p>
+                                </div>
+                                {alreadyIn ? (
+                                  <span className="text-[10px] text-gray-400 italic">Joined</span>
+                                ) : (
+                                  <button
+                                    onClick={() => handleAddMemberToGroup(candidate.id)}
+                                    className="px-2 py-1 rounded bg-[#2c6bed] text-white text-[10px] font-semibold hover:bg-[#1b72e8]"
+                                  >
+                                    + Add
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Group Members List */}
+                  {activeConv.is_group && (
+                    <div className="space-y-2 pt-2 border-t dark:border-zinc-800">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold uppercase tracking-wider text-gray-400">
+                          Members ({groupMembers.length})
+                        </span>
+                        {isGroupAdmin && (
+                          <span className="text-[10px] text-[#2c6bed] font-semibold">You are Admin</span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {groupMembers.map((member) => {
+                          const isSelf = member.user_id === user?.id;
+                          return (
+                            <div
+                              key={member.id}
+                              className="flex items-center justify-between p-2 rounded-lg hover:bg-gray-50 dark:hover:bg-zinc-800/50"
+                            >
+                              <div className="flex items-center space-x-2.5 min-w-0">
+                                <img
+                                  src={member.user.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${member.user.display_name}`}
+                                  alt={member.user.display_name}
+                                  className="h-8 w-8 rounded-full bg-zinc-100 object-cover flex-shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center space-x-1">
+                                    <p className="text-xs font-semibold text-gray-800 dark:text-zinc-200 truncate">
+                                      {member.user.display_name} {isSelf && '(You)'}
+                                    </p>
+                                  </div>
+                                  <p className="text-[10px] text-gray-400 truncate">@{member.user.username}</p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center space-x-1.5 flex-shrink-0">
+                                {member.role === 'admin' ? (
+                                  <span className="inline-flex items-center space-x-0.5 rounded bg-blue-50 dark:bg-blue-950/50 px-1.5 py-0.5 text-[10px] font-bold text-[#2c6bed] border border-blue-200 dark:border-blue-800">
+                                    <Shield className="h-2.5 w-2.5" />
+                                    <span>Admin</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-gray-400 px-1">Member</span>
+                                )}
+
+                                {/* Admin button to remove other members */}
+                                {isGroupAdmin && !isSelf && (
+                                  <button
+                                    onClick={() => handleRemoveMemberFromGroup(member.user_id, member.user.display_name)}
+                                    title={`Remove ${member.user.display_name}`}
+                                    className="p-1 rounded text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                  >
+                                    <UserMinus className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Leave Group Button */}
+                      {user && (
+                        <button
+                          onClick={() => handleRemoveMemberFromGroup(user.id, user.display_name)}
+                          className="mt-4 flex w-full items-center justify-center space-x-2 rounded-lg border border-red-200 dark:border-red-900/30 bg-red-50 dark:bg-red-950/20 py-2 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-100"
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                          <span>Leave Group</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </>
         ) : (
-          // Empty landing state matching Signal Desktop's clean screen
           <div className="flex-1 flex flex-col items-center justify-center text-center p-8 bg-white dark:bg-zinc-950">
             <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-blue-50 dark:bg-blue-950/20 text-[#2c6bed] mb-4">
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="h-12 w-12">
@@ -315,6 +765,49 @@ export default function ChatPage() {
         )}
       </div>
 
+      {/* EDIT CONTACT MODAL */}
+      {showEditContactModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl dark:bg-zinc-900 border dark:border-zinc-800">
+            <div className="flex items-center justify-between pb-3 border-b dark:border-zinc-800">
+              <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">Edit Contact Name</h3>
+              <button onClick={() => setShowEditContactModal(false)} className="text-gray-400 hover:text-gray-600">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleEditContactSubmit} className="mt-4 space-y-4">
+              {editError && <p className="text-xs text-red-600 dark:text-red-400">{editError}</p>}
+              <div>
+                <label className="text-xs font-semibold text-gray-600 dark:text-zinc-400">Display Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full mt-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm focus:border-[#2c6bed] focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+              </div>
+
+              <div className="flex space-x-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEditContactModal(false)}
+                  className="w-1/2 rounded-lg border border-gray-200 py-1.5 text-xs font-semibold text-gray-600 dark:border-zinc-800 dark:text-zinc-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="w-1/2 rounded-lg bg-[#2c6bed] py-1.5 text-xs font-semibold text-white hover:bg-[#1b72e8]"
+                >
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
