@@ -47,9 +47,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     if (!loading) {
       const isAuthPage = pathname === '/login' || pathname === '/register';
-      if (!user && !isAuthPage) {
+      const isLandingPage = pathname === '/';
+
+      if (!user && !isAuthPage && !isLandingPage) {
+        // Redirect to login if user is not logged in and not on a public page
         router.replace('/login');
       } else if (user && isAuthPage) {
+        // Redirect logged-in users away from Auth Pages directly to the Chat interface
         router.replace('/chat');
       }
     }
