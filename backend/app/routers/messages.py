@@ -7,7 +7,11 @@ from app.routers.auth import get_current_user
 from app.models.user import User
 from app.models.conversation import ConversationMember
 from app.models.message import Message, MessageReceipt
-from app.schemas.message import MessageResponse
+from app.schemas.message import (
+    MessageResponse,
+    ReactionResponseSchema,
+    MessageReplyPreview,
+)
 
 router = APIRouter(prefix="/conversations", tags=["Messages"])
 
@@ -41,7 +45,7 @@ def get_message_history(
 
     response = []
     for msg in messages:
-        # Resolve status. For 1-on-1, look at target's receipt. For groups, resolve aggregate or default status.
+        # Resolve delivery/read status
         target_receipt = db.query(MessageReceipt).filter(
             MessageReceipt.message_id == msg.id,
             MessageReceipt.user_id != current_user.id
@@ -50,6 +54,30 @@ def get_message_history(
         status_val = "sent"
         if target_receipt:
             status_val = target_receipt.status
+
+        # Serialize emoji reactions for this message
+        msg_reactions = []
+        if hasattr(msg, "reactions") and msg.reactions:
+            msg_reactions = [
+                ReactionResponseSchema(
+                    id=r.id,
+                    message_id=r.message_id,
+                    user_id=r.user_id,
+                    emoji=r.emoji
+                ) for r in msg.reactions
+            ]
+
+        # Resolve Replied-To quoted message details
+        replied_to_data = None
+        if msg.reply_to_id:
+            parent_msg = db.query(Message).filter(Message.id == msg.reply_to_id).first()
+            if parent_msg:
+                replied_to_data = MessageReplyPreview(
+                    id=parent_msg.id,
+                    sender_id=parent_msg.sender_id,
+                    content=parent_msg.content,
+                    msg_type=parent_msg.msg_type
+                )
 
         response.append(MessageResponse(
             id=msg.id,
@@ -62,7 +90,9 @@ def get_message_history(
             is_disappearing=msg.is_disappearing,
             disappearing_timer=msg.disappearing_timer,
             created_at=msg.created_at,
-            status=status_val
+            status=status_val,
+            reactions=msg_reactions,
+            replied_to=replied_to_data
         ))
 
     return response

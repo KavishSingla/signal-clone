@@ -29,6 +29,25 @@ export interface Conversation {
   other_member?: User;
 }
 
+export interface MessageReaction {
+  id: number;
+  message_id: number;
+  user_id: number;
+  emoji: string;
+  user?: {
+    id: number;
+    display_name: string;
+  };
+}
+
+// Lightweight preview structure for quoted parent messages
+export interface MessageReplyPreview {
+  id: number;
+  sender_id: number;
+  content: string;
+  msg_type: 'text' | 'image' | 'file' | 'system';
+}
+
 export interface Message {
   id: number;
   conversation_id: number;
@@ -37,10 +56,12 @@ export interface Message {
   msg_type: 'text' | 'image' | 'file' | 'system';
   attachment_url?: string;
   reply_to_id?: number;
+  replied_to?: MessageReplyPreview | null; // Nested quoted details
   is_disappearing: boolean;
   disappearing_timer: number;
   created_at: string;
   status: 'sending' | 'sent' | 'delivered' | 'read';
+  reactions?: MessageReaction[];
 }
 
 export interface GroupMember {

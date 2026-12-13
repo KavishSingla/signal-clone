@@ -1,6 +1,25 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime
+
+class ReactionResponseSchema(BaseModel):
+    id: int
+    message_id: int
+    user_id: int
+    emoji: str
+
+    class Config:
+        from_attributes = True
+
+# Lightweight preview schema for replied-to messages
+class MessageReplyPreview(BaseModel):
+    id: int
+    sender_id: int
+    content: str
+    msg_type: str
+
+    class Config:
+        from_attributes = True
 
 # Request schema to load chat history
 class MessageResponse(BaseModel):
@@ -14,20 +33,21 @@ class MessageResponse(BaseModel):
     is_disappearing: bool
     disappearing_timer: int
     created_at: datetime
-    
-    # Receipts tracking status for the UI
-    status: str = "sent" # sent, delivered, read
+    status: str = "sent"
+    reactions: Optional[List[ReactionResponseSchema]] = None
+    # Add nested quoted message details
+    replied_to: Optional[MessageReplyPreview] = None
 
     class Config:
         from_attributes = True
 
 # WebSocket message container schema
 class WSMessagePayload(BaseModel):
-    event: str  # "message", "typing", "receipt"
+    event: str  # "message", "typing", "receipt", "reaction"
     conversation_id: int
     content: Optional[str] = None
     msg_type: Optional[str] = "text"
-    reply_to_id: Optional[int] = None
+    reply_to_id: Optional[int] = None # <-- Capture replies over WebSocket
     is_typing: Optional[bool] = None
-    status: Optional[str] = None  # For receipt: "delivered", "read"
-    message_id: Optional[int] = None  # For identifying the receipt targets
+    status: Optional[str] = None
+    message_id: Optional[int] = None

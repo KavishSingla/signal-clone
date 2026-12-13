@@ -4,15 +4,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { 
   Send, Smile, Paperclip, MoreVertical, Phone, Video, Info, 
   Check, CheckCheck, Trash2, Eraser, UserCog, X, Users, 
-  UserPlus, UserMinus, Shield, LogOut 
+  UserPlus, UserMinus, Shield, LogOut, CornerUpLeft
 } from 'lucide-react';
 import Sidebar from '../../components/sidebar/Sidebar';
 import { useAuth } from '../../context/AuthContext';
 import { useWebSocket } from '../../hooks/useWebSocket';
 import { api } from '../../services/api';
-import { Message, Conversation, GroupMember, User } from '../../types';
+import { Message, Conversation, GroupMember, User, MessageReaction } from '../../types';
 
-// Built-in Signal Emoji Palette (Zero external library dependencies!)
+// Built-in Signal Emoji Palette
 const EMOJI_LIST = [
   '😀', '😂', '🤣', '😊', '😍', '🥰', '😘', '😎',
   '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕',
@@ -38,6 +38,9 @@ export default function ChatPage() {
   const emojiPickerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  // Reply / Quoted Message State
+  const [replyTargetMessage, setReplyTargetMessage] = useState<Message | null>(null);
+
   // Context Menu & Modal States
   const [showMenu, setShowMenu] = useState(false);
   const [showEditContactModal, setShowEditContactModal] = useState(false);
@@ -45,12 +48,15 @@ export default function ChatPage() {
   const [editError, setEditError] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  // Group Info & Admin Controls Drawer States
+  // Group Info Drawer States
   const [showGroupInfo, setShowGroupInfo] = useState(false);
   const [groupMembers, setGroupMembers] = useState<GroupMember[]>([]);
   const [addMemberSearch, setAddMemberSearch] = useState('');
   const [addMemberResults, setAddMemberResults] = useState<User[]>([]);
   const [groupActionError, setGroupActionError] = useState('');
+
+  // Hover target for Reactions & Reply Actions
+  const [hoveredMessageId, setHoveredMessageId] = useState<number | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -135,12 +141,13 @@ export default function ChatPage() {
     setShowMenu(false);
     setShowEmojiPicker(false);
     setShowGroupInfo(false);
+    setReplyTargetMessage(null); // Reset reply drafts on thread switch
     setGroupActionError('');
 
     try {
       await api.post(`/conversations/${convId}/read`);
     } catch (err) {
-      // Ignore if /read route isn't present on older commit
+      // Ignore fallback
     }
 
     loadActiveConversationDetails(convId);
@@ -168,7 +175,67 @@ export default function ChatPage() {
   const currentUserRole = groupMembers.find(m => m.user_id === user?.id)?.role;
   const isGroupAdmin = currentUserRole === 'admin';
 
-  // Admin Action: Add member to group
+  // Add emoji reaction
+  const handleAddReaction = async (messageId: number, emoji: string) => {
+    try {
+      const res = await api.post<MessageReaction>(`/messages/${messageId}/reactions`, { emoji });
+      
+      // Update local state instantly
+      setMessages(prev => prev.map(msg => {
+        if (msg.id === messageId) {
+          const reactions = msg.reactions || [];
+          const existingIdx = reactions.findIndex(r => r.user_id === user?.id);
+          const updatedReactions = [...reactions];
+          
+          if (existingIdx !== -1) {
+            updatedReactions[existingIdx] = res.data;
+          } else {
+            updatedReactions.push(res.data);
+          }
+          return { ...msg, reactions: updatedReactions };
+        }
+        return msg;
+      }));
+
+      // Broadcast reaction change over WebSockets
+      sendEvent({
+        event: 'reaction',
+        conversation_id: activeConvId,
+        message_id: messageId,
+        reaction: res.data
+      });
+    } catch (err) {
+      console.error('Failed to add reaction', err);
+    }
+  };
+
+  // Remove emoji reaction
+  const handleRemoveReaction = async (messageId: number) => {
+    try {
+      await api.delete(`/messages/${messageId}/reactions`);
+      
+      // Update local state
+      setMessages(prev => prev.map(msg => {
+        if (msg.id === messageId) {
+          const reactions = msg.reactions || [];
+          return { ...msg, reactions: reactions.filter(r => r.user_id !== user?.id) };
+        }
+        return msg;
+      }));
+
+      // Broadcast removal
+      sendEvent({
+        event: 'reaction_removed',
+        conversation_id: activeConvId,
+        message_id: messageId,
+        user_id: user?.id
+      });
+    } catch (err) {
+      console.error('Failed to remove reaction', err);
+    }
+  };
+
+  // Admin Actions
   const handleAddMemberToGroup = async (newUserId: number) => {
     if (!activeConvId) return;
     setGroupActionError('');
@@ -185,7 +252,6 @@ export default function ChatPage() {
     }
   };
 
-  // Admin Action: Remove member from group (or Leave group)
   const handleRemoveMemberFromGroup = async (targetUserId: number, targetName: string) => {
     if (!activeConvId) return;
     const isSelf = targetUserId === user?.id;
@@ -213,7 +279,6 @@ export default function ChatPage() {
     }
   };
 
-  // Actions from 3-dots menu
   const handleDeleteConversation = async () => {
     if (!activeConvId) return;
     if (!confirm('Are you sure you want to delete this entire conversation?')) return;
@@ -294,7 +359,10 @@ export default function ChatPage() {
         is_disappearing: false,
         disappearing_timer: 0,
         created_at: data.created_at,
-        status: data.sender_id === user?.id ? 'sent' : 'read'
+        status: data.sender_id === user?.id ? 'sent' : 'read',
+        reply_to_id: data.reply_to_id,
+        replied_to: data.replied_to,
+        reactions: []
       };
 
       setMessages(prev => [...prev, newMsg]);
@@ -307,6 +375,24 @@ export default function ChatPage() {
           status: 'read'
         });
       }
+    } else if (event === 'reaction') {
+      setMessages(prev => prev.map(msg => {
+        if (msg.id === data.message_id) {
+          const reactions = msg.reactions || [];
+          const updated = reactions.filter(r => r.user_id !== data.reaction.user_id);
+          updated.push(data.reaction);
+          return { ...msg, reactions: updated };
+        }
+        return msg;
+      }));
+    } else if (event === 'reaction_removed') {
+      setMessages(prev => prev.map(msg => {
+        if (msg.id === data.message_id) {
+          const reactions = msg.reactions || [];
+          return { ...msg, reactions: reactions.filter(r => r.user_id !== data.user_id) };
+        }
+        return msg;
+      }));
     } else if (event === 'typing') {
       if (data.user_id !== user?.id) {
         setIsContactTyping(data.is_typing);
@@ -325,7 +411,6 @@ export default function ChatPage() {
 
   const { sendEvent } = useWebSocket({ token, onMessageReceived: handleWebSocketMessage });
 
-  // Insert chosen emoji into the message composer input
   const handleEmojiClick = (emoji: string) => {
     setComposerText(prev => prev + emoji);
     inputRef.current?.focus();
@@ -339,10 +424,12 @@ export default function ChatPage() {
       event: 'message',
       conversation_id: activeConvId,
       content: composerText,
-      msg_type: 'text'
+      msg_type: 'text',
+      reply_to_id: replyTargetMessage ? replyTargetMessage.id : null // Bind selected reply target
     });
 
     setComposerText('');
+    setReplyTargetMessage(null); // Close active reply draft panel
     setShowEmojiPicker(false);
     sendEvent({
       event: 'typing',
@@ -387,9 +474,9 @@ export default function ChatPage() {
       <div className="flex-1 flex h-full bg-gray-50 dark:bg-zinc-950 overflow-hidden">
         {activeConv ? (
           <>
-            {/* Center Chat Column */}
+            {/* Center Chat Message Area */}
             <div className="flex-1 flex flex-col h-full overflow-hidden">
-              {/* Header */}
+              {/* Chat Header */}
               <div className="flex items-center justify-between px-6 py-3 bg-white dark:bg-zinc-900 border-b border-gray-100 dark:border-zinc-800/80 shadow-sm relative">
                 <div 
                   onClick={() => activeConv.is_group && setShowGroupInfo(prev => !prev)}
@@ -398,7 +485,7 @@ export default function ChatPage() {
                   <img 
                     src={activeConv.avatar_url || `https://api.dicebear.com/7.x/initials/svg?seed=${activeConv.name}`} 
                     alt="Avatar" 
-                    className="h-10 w-10 rounded-full border dark:border-zinc-800 object-cover" 
+                    className="h-10 w-10 rounded-full border dark:border-zinc-800 object-cover bg-zinc-100" 
                   />
                   <div>
                     <div className="flex items-center space-x-2">
@@ -413,13 +500,13 @@ export default function ChatPage() {
                       {isContactTyping 
                         ? 'Typing...' 
                         : activeConv.is_group 
-                          ? 'Click header or info icon to view group members'
+                          ? 'Click header to view group members'
                           : (activeConv.other_member?.status === 'online' ? 'Online' : 'Offline')}
                     </p>
                   </div>
                 </div>
 
-                {/* Header Action Icons */}
+                {/* Header Actions */}
                 <div className="flex items-center space-x-3 text-gray-500 dark:text-zinc-400">
                   <button className="p-1.5 rounded-full hover:bg-gray-100 dark:hover:bg-zinc-800" title="Voice Call (Coming Soon)">
                     <Phone className="h-5 w-5" />
@@ -435,7 +522,7 @@ export default function ChatPage() {
                     <Info className="h-5 w-5" />
                   </button>
                   
-                  {/* 3-DOTS BUTTON */}
+                  {/* 3-DOTS CONTEXT TRIGGER */}
                   <div className="relative" ref={menuRef}>
                     <button 
                       onClick={() => setShowMenu(prev => !prev)}
@@ -444,7 +531,7 @@ export default function ChatPage() {
                       <MoreVertical className="h-5 w-5" />
                     </button>
 
-                    {/* 3-DOTS DROPDOWN MENU */}
+                    {/* dropdown options */}
                     {showMenu && (
                       <div className="absolute right-0 top-9 z-50 w-56 rounded-xl bg-white p-1.5 shadow-xl border border-gray-100 dark:bg-zinc-900 dark:border-zinc-800">
                         {activeConv.is_group ? (
@@ -508,10 +595,11 @@ export default function ChatPage() {
                 </div>
               </div>
 
-              {/* Chat Messages */}
+              {/* Chat Message Lists and Replies */}
               <div className="flex-1 overflow-y-auto p-6 space-y-3">
                 {messages.map((msg, index) => {
                   const isMe = msg.sender_id === user?.id;
+                  const isHovered = hoveredMessageId === msg.id;
 
                   if (msg.msg_type === 'system') {
                     return (
@@ -523,16 +611,85 @@ export default function ChatPage() {
                     );
                   }
 
+                  // Group reactions by emoji type
+                  const reactionsList = msg.reactions || [];
+                  const groupedReactions = reactionsList.reduce((acc, curr) => {
+                    acc[curr.emoji] = (acc[curr.emoji] || 0) + 1;
+                    return acc;
+                  }, {} as Record<string, number>);
+
+                  // Find if current logged-in user reacted with a specific emoji
+                  const userReactionEmoji = reactionsList.find(r => r.user_id === user?.id)?.emoji;
+
                   return (
-                    <div key={msg.id || index} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
-                      <div className="max-w-[70%] flex flex-col">
+                    <div 
+                      key={msg.id || index} 
+                      className={`flex ${isMe ? 'justify-end' : 'justify-start'} relative group`}
+                      onMouseEnter={() => setHoveredMessageId(msg.id)}
+                      onMouseLeave={() => setHoveredMessageId(null)}
+                    >
+                      <div className="max-w-[70%] flex flex-col relative">
                         {activeConv.is_group && !isMe && (
                           <span className="text-[11px] font-bold text-[#2c6bed] ml-2 mb-0.5">
                             {getSenderName(msg.sender_id)}
                           </span>
                         )}
+
+                        {/* SIGNAL-STYLE HOVER TOOLBAR (EMOJIS + REPLY BUTTON) */}
+                        {isHovered && msg.id && (
+                          <div className={`absolute -top-7 z-10 flex items-center space-x-1.5 rounded-full bg-white dark:bg-zinc-900 border border-gray-100 dark:border-zinc-800 px-2.5 py-1 shadow-md ${
+                            isMe ? 'right-0' : 'left-0'
+                          }`}>
+                            <div className="flex items-center space-x-1 border-r border-gray-150 dark:border-zinc-800 pr-1.5">
+                              {['👍', '❤️', '😂', '😮', '😢', '🙏'].map(emoji => (
+                                <button
+                                  key={emoji}
+                                  onClick={() => {
+                                    if (userReactionEmoji === emoji) {
+                                      handleRemoveReaction(msg.id);
+                                    } else {
+                                      handleAddReaction(msg.id, emoji);
+                                    }
+                                  }}
+                                  className={`hover:scale-125 transition-transform text-sm px-0.5 rounded ${
+                                    userReactionEmoji === emoji ? 'bg-blue-100 dark:bg-blue-950/40' : ''
+                                  }`}
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
+                            {/* HOVER REPLY ICON */}
+                            <button
+                              type="button"
+                              onClick={() => setReplyTargetMessage(msg)}
+                              className="text-gray-400 hover:text-[#2c6bed] transition-colors p-0.5"
+                              title="Reply to Message"
+                            >
+                              <CornerUpLeft className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+
+                        {/* QUOTED / REPLIED-TO PREVIEW RENDERED ABOVE BUBBLE */}
+                        {msg.replied_to && (
+                          <div className={`mb-1 p-2 rounded-t-xl text-xs border border-b-0 flex flex-col ${
+                            isMe 
+                              ? 'bg-blue-600/40 border-blue-400/30 text-white rounded-l-xl self-end' 
+                              : 'bg-gray-100 border-gray-200 dark:bg-zinc-800/40 dark:border-zinc-800 text-gray-500 dark:text-zinc-400 rounded-r-xl'
+                          }`}>
+                            <span className="font-bold text-[10px] text-[#2c6bed]">
+                              {msg.replied_to.sender_id === user?.id ? 'You' : getSenderName(msg.replied_to.sender_id)}
+                            </span>
+                            <span className="truncate max-w-[200px] italic">
+                              {msg.replied_to.content}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Message Bubble */}
                         <div 
-                          className={`rounded-2xl px-4 py-2.5 text-sm shadow-sm ${
+                          className={`rounded-2xl px-4 py-2.5 text-sm shadow-sm relative ${
                             isMe 
                               ? 'bg-[#2c6bed] text-white rounded-br-none' 
                               : 'bg-white dark:bg-zinc-800 border border-gray-100 dark:border-zinc-800 text-gray-900 dark:text-zinc-100 rounded-bl-none'
@@ -557,6 +714,29 @@ export default function ChatPage() {
                             )}
                           </div>
                         </div>
+
+                        {/* reactions counts pills */}
+                        {reactionsList.length > 0 && (
+                          <div className={`flex flex-wrap gap-1 mt-1 ${isMe ? 'justify-end' : 'justify-start'}`}>
+                            {Object.entries(groupedReactions).map(([emoji, count]) => {
+                              const didReact = userReactionEmoji === emoji;
+                              return (
+                                <button
+                                  key={emoji}
+                                  onClick={() => didReact ? handleRemoveReaction(msg.id) : handleAddReaction(msg.id, emoji)}
+                                  className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-xs font-medium border transition-colors ${
+                                    didReact
+                                      ? 'bg-blue-50 border-blue-200 text-[#2c6bed] dark:bg-blue-950/30 dark:border-blue-800'
+                                      : 'bg-white border-gray-150 text-gray-600 dark:bg-zinc-900 dark:border-zinc-800 dark:text-zinc-300 hover:bg-gray-50'
+                                  }`}
+                                >
+                                  <span>{emoji}</span>
+                                  {count > 1 && <span className="text-[10px]">{count}</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -577,10 +757,34 @@ export default function ChatPage() {
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* Input Composer with Working Emoji Picker */}
+              {/* Input Composer with Slide-Up Quoted Preview Bar */}
               <div className="p-4 bg-white dark:bg-zinc-900 border-t border-gray-100 dark:border-zinc-800/80 relative">
                 
-                {/* FLOATING EMOJI PICKER POPOVER */}
+                {/* ACTIVE REPLY SELECTION PREVIEW DRAWER */}
+                {replyTargetMessage && (
+                  <div className="flex items-center justify-between bg-blue-50/50 dark:bg-blue-950/10 border border-blue-100 dark:border-blue-900/30 rounded-xl px-4 py-2 mb-3">
+                    <div className="flex items-center space-x-2.5 min-w-0">
+                      <div className="h-8 w-1 bg-[#2c6bed] rounded-full" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#2c6bed]">
+                          Replying to {replyTargetMessage.sender_id === user?.id ? 'yourself' : getSenderName(replyTargetMessage.sender_id)}
+                        </p>
+                        <p className="text-[11px] text-gray-500 dark:text-zinc-400 truncate max-w-[400px]">
+                          {replyTargetMessage.content}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setReplyTargetMessage(null)}
+                      className="text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+
+                {/* EMOJI PICKER POPOVER */}
                 {showEmojiPicker && (
                   <div 
                     ref={emojiPickerRef}
@@ -621,10 +825,9 @@ export default function ChatPage() {
                       type="text"
                       value={composerText}
                       onChange={handleInputChange}
-                      placeholder="New Message"
+                      placeholder={replyTargetMessage ? "Type your reply..." : "New Message"}
                       className="w-full rounded-full bg-gray-100 dark:bg-zinc-800 pl-4 pr-10 py-2.5 text-sm placeholder-gray-400 focus:outline-none dark:text-zinc-100"
                     />
-                    {/* WORKING SMILEY EMOJI BUTTON */}
                     <button 
                       type="button" 
                       onClick={() => setShowEmojiPicker(prev => !prev)}
@@ -649,7 +852,7 @@ export default function ChatPage() {
               </div>
             </div>
 
-            {/* RIGHT-HAND CONVERSATION / GROUP INFO DRAWER */}
+            {/* Right-Hand Info Drawer */}
             {showGroupInfo && (
               <div className="w-80 h-full bg-white dark:bg-zinc-900 border-l border-gray-200 dark:border-zinc-800 flex flex-col">
                 <div className="flex items-center justify-between px-5 py-3.5 border-b dark:border-zinc-800">
@@ -689,6 +892,7 @@ export default function ChatPage() {
                     </div>
                   )}
 
+                  {/* Add New Member */}
                   {activeConv.is_group && isGroupAdmin && (
                     <div className="space-y-2 pt-2 border-t dark:border-zinc-800">
                       <label className="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center space-x-1">
@@ -730,6 +934,7 @@ export default function ChatPage() {
                     </div>
                   )}
 
+                  {/* Group Members List */}
                   {activeConv.is_group && (
                     <div className="space-y-2 pt-2 border-t dark:border-zinc-800">
                       <div className="flex items-center justify-between">
@@ -828,7 +1033,6 @@ export default function ChatPage() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-
             <form onSubmit={handleEditContactSubmit} className="mt-4 space-y-4">
               {editError && <p className="text-xs text-red-600 dark:text-red-400">{editError}</p>}
               <div>
@@ -841,7 +1045,6 @@ export default function ChatPage() {
                   className="w-full mt-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm focus:border-[#2c6bed] focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
               </div>
-
               <div className="flex space-x-3 pt-2">
                 <button
                   type="button"
